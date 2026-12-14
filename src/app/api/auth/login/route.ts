@@ -4,6 +4,28 @@ import { setAuthCookie } from '@/lib/authCookie'
 
 const STRAPI_URL = process.env.NEXT_PUBLIC_STRAPI_URL
 
+// Traduce la respuesta de error de Strapi al mensaje que ve el afiliado.
+// Un fallo de credenciales no debe presentarse como un fallo de conexión.
+function loginError(strapiStatus: number, body: string) {
+  if (strapiStatus === 429) {
+    return { error: 'Demasiados intentos. Espere un minuto e intente de nuevo.', status: 429 }
+  }
+
+  if (strapiStatus === 400) {
+    if (body.includes('Invalid identifier or password')) {
+      return { error: 'Correo o contraseña incorrectos', status: 401 }
+    }
+    if (body.includes('not confirmed')) {
+      return { error: 'Su cuenta no ha sido confirmada. Revise su correo electrónico.', status: 403 }
+    }
+    if (body.includes('blocked')) {
+      return { error: 'Su cuenta ha sido bloqueada. Contacte al administrador.', status: 403 }
+    }
+  }
+
+  return { error: 'Error de conexión con el servidor de autenticación', status: 500 }
+}
+
 export async function POST(request: NextRequest) {
   try {
     const { email, password } = await request.json()
@@ -23,9 +45,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Autenticar con Strapi usando fetch
-    // Probar diferentes endpoints según la versión de Strapi
-    let response: Response
-    let data: { 
+    let data: {
       user: { 
         id: number; 
         username: string; 
@@ -48,9 +68,11 @@ export async function POST(request: NextRequest) {
       jwt: string 
     }
 
+    // La variable puede venir con o sin `/api` y con slash final
+    const baseUrl = STRAPI_URL.replace(/\/+$/, '').replace(/\/api$/, '')
+
     try {
-      // Intentar con Strapi v4 (endpoint estándar)
-      response = await fetch(`${STRAPI_URL}/api/auth/local`, {
+      const response = await fetch(`${baseUrl}/api/auth/local`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -61,32 +83,14 @@ export async function POST(request: NextRequest) {
         }),
       })
 
-      if (response.ok) {
-        data = await response.json()
-      } else {
-        // Si falla, intentar con Strapi v3
-        response = await fetch(`${STRAPI_URL}/auth/local`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            identifier: email,
-            password,
-          }),
-        })
-
-        if (response.ok) {
-          data = await response.json()
-        } else {
-          const errorText = await response.text()
-          console.error('Error de Strapi:', response.status, errorText)
-          return NextResponse.json(
-            { error: 'Error de conexión con el servidor de autenticación' },
-            { status: 500 }
-          )
-        }
+      if (!response.ok) {
+        const errorText = await response.text()
+        console.error('Error de Strapi:', response.status, errorText)
+        const { error, status } = loginError(response.status, errorText)
+        return NextResponse.json({ error }, { status })
       }
+
+      data = await response.json()
     } catch (fetchError) {
       console.error('Error de conexión:', fetchError)
       return NextResponse.json(
@@ -99,14 +103,11 @@ export async function POST(request: NextRequest) {
 
     // Obtener información completa del usuario incluyendo affiliateCompany e isEditor
     try {
-      // Normalizar STRAPI_URL (remover /api si ya está incluido)
-      const baseUrl = STRAPI_URL?.endsWith('/api') ? STRAPI_URL.slice(0, -4) : STRAPI_URL
-      
       // Una sola consulta a /users/me con el JWT recién emitido (devuelve solo al
       // propio usuario). Antes se pedía /users/:id tres veces, y en producción
       // respondía 400 (visible en los logs de PM2), con lo que el login perdía
       // affiliateCompany, role, isEditor e isPropertiesEditor.
-      const me = await fetchStrapiMe(baseUrl as string, jwt)
+      const me = await fetchStrapiMe(baseUrl, jwt)
 
       if (me.ok) {
         const userDetails = me.user
